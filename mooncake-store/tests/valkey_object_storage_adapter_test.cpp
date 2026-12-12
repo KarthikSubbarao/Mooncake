@@ -254,6 +254,111 @@ TEST(ValkeyObjectStorageAdapterTest, LiveModuleRoundTrip) {
     ASSERT_FALSE(missing);
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
+
+std::string LiveRunPrefix() { return std::to_string(::getpid()) + ":"; }
+
+// Values large enough that the allocator maps them fresh each time, so a
+// freed buffer's address can come back over new zeroed pages. Each round
+// writes and reads through newly allocated buffers and checks every page.
+TEST(ValkeyObjectStorageAdapterTest, LiveLargeValuesSurviveBufferReuse) {
+    if (!std::getenv("MOONCAKE_VALKEY_ADDRESSES"))
+        GTEST_SKIP() << "MOONCAKE_VALKEY_ADDRESSES is not set";
+    ValkeyObjectStorageAdapter adapter;
+    ASSERT_TRUE(adapter.Init());
+    const std::string key = LiveRunPrefix() + "large";
+    for (const size_t size : {size_t{64} << 20, size_t{256} << 20}) {
+        for (int round = 0; round < 3; ++round) {
+            const char seed = static_cast<char>((size >> 20) + round);
+            {
+                std::vector<char> value(size);
+                for (size_t j = 0; j < size; j += 4096)
+                    value[j] = static_cast<char>(seed + j / 4096);
+                value.back() = seed;
+                ASSERT_TRUE(adapter.Put(key, {value.data(), value.size()}));
+            }
+            std::vector<char> out(size, 0);
+            auto read = adapter.Get(key, out.data(), out.size());
+            ASSERT_TRUE(read) << "size " << size << " round " << round;
+            ASSERT_EQ(*read, size);
+            size_t wrong = 0;
+            for (size_t j = 0; j < size; j += 4096)
+                wrong += out[j] != static_cast<char>(seed + j / 4096);
+            EXPECT_EQ(wrong, 0u) << "size " << size << " round " << round;
+            EXPECT_EQ(out.back(), seed);
+        }
+    }
+    EXPECT_TRUE(adapter.Delete(key));
+}
+
+// The server refuses a value larger than the buffer before writing any of
+// it, so the caller's memory is left as it was.
+TEST(ValkeyObjectStorageAdapterTest, LiveGetIntoSmallerBufferIsRefused) {
+    if (!std::getenv("MOONCAKE_VALKEY_ADDRESSES"))
+        GTEST_SKIP() << "MOONCAKE_VALKEY_ADDRESSES is not set";
+    ValkeyObjectStorageAdapter adapter;
+    ASSERT_TRUE(adapter.Init());
+    const std::string key = LiveRunPrefix() + "too_large";
+    std::vector<char> value(1 << 20, 'v');
+    ASSERT_TRUE(adapter.Put(key, {value.data(), value.size()}));
+    std::vector<char> out(value.size() / 2, 'x');
+    auto read = adapter.Get(key, out.data(), out.size());
+    EXPECT_FALSE(read);
+    EXPECT_EQ(out, std::vector<char>(out.size(), 'x'));
+    // The connections are still usable after the refusal.
+    std::vector<char> whole(value.size());
+    auto again = adapter.Get(key, whole.data(), whole.size());
+    ASSERT_TRUE(again);
+    EXPECT_EQ(whole, value);
+    EXPECT_TRUE(adapter.Delete(key));
+}
+
+// Many small keys in one batch, so that against a cluster with several
+// shards the commands spread over every node and many slots.
+TEST(ValkeyObjectStorageAdapterTest, LiveBatchSpreadsOverManyKeys) {
+    if (!std::getenv("MOONCAKE_VALKEY_ADDRESSES"))
+        GTEST_SKIP() << "MOONCAKE_VALKEY_ADDRESSES is not set";
+    ValkeyObjectStorageAdapter adapter;
+    ASSERT_TRUE(adapter.Init());
+    constexpr size_t kKeys = 512;
+    constexpr size_t kSize = 64 << 10;
+    std::vector<std::vector<char> > values(kKeys), outs(kKeys);
+    std::vector<iovec> iovs(kKeys);
+    std::vector<ObjectPutRequest> puts;
+    std::vector<ObjectGetRequest> gets;
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < kKeys; ++i) {
+        keys.push_back(LiveRunPrefix() + "spread:" + std::to_string(i));
+        values[i].assign(kSize, static_cast<char>(i));
+        iovs[i] = {values[i].data(), kSize};
+        outs[i].assign(kSize, 0);
+    }
+    for (size_t i = 0; i < kKeys; ++i) {
+        puts.push_back({keys[i], &iovs[i], 1});
+        gets.push_back({keys[i], outs[i].data(), kSize});
+    }
+    for (const auto& put : adapter.PutBatch(puts)) ASSERT_TRUE(put);
+    auto reads = adapter.GetBatch(gets);
+    for (size_t i = 0; i < kKeys; ++i) {
+        ASSERT_TRUE(reads[i]) << keys[i];
+        EXPECT_EQ(outs[i], values[i]) << keys[i];
+    }
+    for (const auto& deleted : adapter.DeleteBatch(keys)) EXPECT_TRUE(deleted);
+}
+
+// Against a cluster, a standalone client is refused at Init instead of
+// working only until the cluster gains a second shard.
+TEST(ValkeyObjectStorageAdapterTest, LiveStandaloneClientRefusesCluster) {
+    const char* cluster = std::getenv("MOONCAKE_VALKEY_CLUSTER_MODE");
+    if (!std::getenv("MOONCAKE_VALKEY_ADDRESSES") || !cluster ||
+        std::string(cluster) != "true")
+        GTEST_SKIP() << "needs a cluster and MOONCAKE_VALKEY_CLUSTER_MODE=true";
+    ::setenv("MOONCAKE_VALKEY_CLUSTER_MODE", "false", 1);
+    ValkeyObjectStorageAdapter adapter;
+    auto init = adapter.Init();
+    ::setenv("MOONCAKE_VALKEY_CLUSTER_MODE", "true", 1);
+    ASSERT_FALSE(init);
+    EXPECT_EQ(init.error(), ErrorCode::INVALID_PARAMS);
+}
 #endif
 
 }  // namespace

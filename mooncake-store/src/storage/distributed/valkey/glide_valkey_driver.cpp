@@ -4,9 +4,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -142,6 +146,7 @@ class GlideValkeyDriver final : public ValkeyDriver {
             if (!client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
             idle_.push_back(client);
         }
+        if (!config_.cluster_mode) return CheckNotCluster(idle_.front());
         return {};
     }
 
@@ -163,27 +168,60 @@ class GlideValkeyDriver final : public ValkeyDriver {
     tl::expected<void, ErrorCode> Delete(std::string_view key) override {
         Lease lease(*this);
         if (!lease.client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
-        static constexpr char kDel[] = "DEL";
-        const uintptr_t args[] = {reinterpret_cast<uintptr_t>(kDel),
-                                  reinterpret_cast<uintptr_t>(key.data())};
-        const unsigned long lens[] = {sizeof(kDel) - 1, key.size()};
+        if (!Command(lease.client, {"DEL", key}))
+            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        return {};
+    }
+
+   private:
+    // Sends one command and passes its reply to `read`. False, with the error
+    // logged, when the command failed.
+    bool Command(
+        const void* client, std::initializer_list<std::string_view> argv,
+        const std::function<void(const glide::CommandResponse&)>& read = {}) {
+        std::vector<uintptr_t> args;
+        std::vector<unsigned long> lens;
+        for (const auto arg : argv) {
+            args.push_back(reinterpret_cast<uintptr_t>(arg.data()));
+            lens.push_back(arg.size());
+        }
         glide::CommandResult* result =
-            glide::command(lease.client, 0, glide::CustomCommand, 2, args, lens,
-                           nullptr, 0, 0);
-        tl::expected<void, ErrorCode> status;
-        if (!result || result->command_error) {
-            LOG(ERROR) << "Valkey: DEL failed: "
+            glide::command(client, 0, glide::CustomCommand, args.size(),
+                           args.data(), lens.data(), nullptr, 0, 0);
+        const bool ok = result && !result->command_error;
+        if (!ok)
+            LOG(ERROR) << "Valkey: " << *argv.begin() << " failed: "
                        << ErrorText(
                               result && result->command_error
                                   ? result->command_error->command_error_message
                                   : nullptr);
-            status = tl::make_unexpected(ErrorCode::RPC_FAIL);
-        }
+        else if (read && result->response)
+            read(*result->response);
         glide::free_command_result(result);
-        return status;
+        return ok;
     }
 
-   private:
+    // A standalone client works against a cluster only while one shard owns
+    // every slot, and its commands fail with MOVED once the cluster scales
+    // out, so the mismatch is refused up front.
+    tl::expected<void, ErrorCode> CheckNotCluster(const void* client) {
+        std::string info;
+        if (!Command(client, {"INFO", "cluster"},
+                     [&](const glide::CommandResponse& reply) {
+                         if (reply.response_type == glide::String &&
+                             reply.string_value)
+                             info.assign(reply.string_value,
+                                         reply.string_value_len);
+                     }))
+            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        if (info.find("cluster_enabled:1") != std::string::npos) {
+            LOG(ERROR) << "Valkey: the server runs in cluster mode; set "
+                          "MOONCAKE_VALKEY_CLUSTER_MODE=true";
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return {};
+    }
+
     // Borrows one of the fixed connection slots for one call. An empty slot,
     // left by a failed reconnect or by a transfer that ended without a server
     // reply (GLIDE then revokes the connection's regions), reconnects here.
@@ -240,11 +278,16 @@ class GlideValkeyDriver final : public ValkeyDriver {
             glide::create_client(reinterpret_cast<const uint8_t*>(bytes.data()),
                                  bytes.size(), &type, nullptr, nullptr, 0);
         const void* client = response ? response->conn_ptr : nullptr;
-        if (!client)
-            LOG(ERROR) << "Valkey: connecting failed: "
-                       << ErrorText(response
-                                        ? response->connection_error_message
-                                        : nullptr);
+        if (!client) {
+            const char* error = ErrorText(
+                response ? response->connection_error_message : nullptr);
+            LOG(ERROR) << "Valkey: connecting failed: " << error;
+            // A TLS-only server, such as ElastiCache with in-transit
+            // encryption, never answers a plaintext handshake.
+            if (!config_.tls && std::strstr(error, "timed out"))
+                LOG(ERROR) << "Valkey: if the server requires TLS, set "
+                              "MOONCAKE_VALKEY_TLS=true";
+        }
         if (response)
             glide::free_connection_response(
                 const_cast<glide::ConnectionResponse*>(response));

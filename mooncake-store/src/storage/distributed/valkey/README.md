@@ -83,10 +83,47 @@ later.
 The module's own configuration (DRAM and NVMe sizes, eviction policy, fabric
 provider) is set on the Valkey server.
 
+When `MOONCAKE_VALKEY_CLUSTER_MODE` is `false` and the server runs in cluster
+mode, initialization fails: a standalone client works only while one shard
+owns every slot, and would start failing with `MOVED` once the cluster gains a
+shard.
+
+## Amazon ElastiCache
+
+ElastiCache distributed KV caching (`cache.i8ge.48xlarge`, Valkey 9.1 or
+later) runs the module with cluster mode and in-transit encryption required.
+Point the backend at the cluster's configuration endpoint and log in as an
+RBAC user from the cluster's user group:
+
+```bash
+export MOONCAKE_DFS_FS_ADAPTER=valkey-large-object
+export MOONCAKE_DFS_SINGLE_TENANT=true
+export MOONCAKE_VALKEY_ADDRESSES=clustercfg.<name>.<id>.<region>.cache.amazonaws.com:6379
+export MOONCAKE_VALKEY_CLUSTER_MODE=true
+export MOONCAKE_VALKEY_TLS=true          # verified with the system trust store
+export MOONCAKE_VALKEY_USERNAME=mooncake # an RBAC user, e.g. access string "on ~* +@all"
+export MOONCAKE_VALKEY_PASSWORD=...
+```
+
+The client needs an EFA interface (`InterfaceType=efa`) in the cluster's VPC.
+In testing, the client was in the cluster's subnet and both used one security
+group that allows all traffic from itself. Without `MOONCAKE_VALKEY_TLS=true`
+the connection times out, because the server never answers a plaintext
+handshake.
+
+Each transfer registers its buffer, and on one client those registrations
+run at about 2,600 per second in total, whatever the connection count. Small
+objects are bound by that: 1 MiB values reached about 12 Gbps each way with 8
+or with 32 connections, while 64 MiB values reached the client's EFA line
+rate (about 75 Gbps each way).
+
 ## Testing
 
 `valkey_object_storage_adapter_test` covers the adapter against an in-memory
-driver. With `USE_VALKEY` it also has a live test, skipped unless
-`MOONCAKE_VALKEY_ADDRESSES` names a server. For a machine without EFA, start
+driver. With `USE_VALKEY` it also has live tests, skipped unless
+`MOONCAKE_VALKEY_ADDRESSES` names a server: round trips of batches, of many
+keys and of 64 and 256 MiB values through freshly allocated buffers, a read
+into a buffer smaller than the value, and, against a cluster, the standalone
+client refusal. For a machine without EFA, start
 the module with `--largeobj.fabric-provider Emulated` and run the test with
 `MOONCAKE_VALKEY_RDMA_PROVIDER=tcp`.
