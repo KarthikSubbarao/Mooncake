@@ -329,6 +329,11 @@ if(USE_VALKEY)
   protobuf_generate_cpp(GLIDE_PROTO_SRCS GLIDE_PROTO_HDRS
                         ${GLIDE_PATH}/proto/connection_request.proto)
   list(APPEND EXTRA_LIBS ${GLIDE_FFI_LIB} protobuf::libprotobuf dl)
+  # GLIDE's C API exports generic names (command, create_client, ...). Keep
+  # them out of the dynamic symbol table of every library that links the
+  # Store, such as the Python module, so they cannot clash with another copy
+  # of GLIDE in the same process.
+  list(APPEND EXTRA_LIBS "-Wl,--exclude-libs,libglide_ffi.a")
   message(STATUS "Valkey DFS backend: Enabled (GLIDE at ${GLIDE_PATH})")
 endif()
 
