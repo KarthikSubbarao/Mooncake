@@ -254,6 +254,64 @@ TEST(ValkeyObjectStorageAdapterTest, LiveModuleRoundTrip) {
     ASSERT_FALSE(missing);
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
+
+// Transfers into registered memory reuse the connections' registrations,
+// and once it is unregistered they register their own buffer again.
+TEST(ValkeyObjectStorageAdapterTest,
+     LiveRegisteredMemorySkipsPerTransferRegistration) {
+    if (!std::getenv("MOONCAKE_VALKEY_ADDRESSES"))
+        GTEST_SKIP() << "MOONCAKE_VALKEY_ADDRESSES is not set";
+    ValkeyObjectStorageAdapter adapter;
+    constexpr size_t kKeys = 16;
+    constexpr size_t kSize = 4 << 20;
+    std::vector<char> values(kKeys * kSize), outs(kKeys * kSize, 0);
+    for (size_t j = 0; j < values.size(); ++j)
+        values[j] = static_cast<char>(j * 131 + j / kSize);
+    adapter.RegisterBuffer(values.data(), values.size());  // before Init
+    ASSERT_TRUE(adapter.Init());
+    adapter.RegisterBuffer(outs.data(), outs.size());  // after Init
+
+    // Both buffers fit in one piece, kept on every connection.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const char* configured = std::getenv("MOONCAKE_VALKEY_CONNECTIONS");
+    const size_t connections = configured ? std::stoul(configured) : 8;
+    while (adapter.RegistrationStats().registrations < 2 * connections) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const std::string run = std::to_string(::getpid()) + ":kept:";
+    std::vector<iovec> iovs(kKeys);
+    std::vector<ObjectPutRequest> puts;
+    std::vector<ObjectGetRequest> gets;
+    for (size_t i = 0; i < kKeys; ++i) {
+        iovs[i] = {values.data() + i * kSize, kSize};
+        puts.push_back({run + std::to_string(i), &iovs[i], 1});
+        gets.push_back(
+            {run + std::to_string(i), outs.data() + i * kSize, kSize});
+    }
+    for (const auto& put : adapter.PutBatch(puts)) ASSERT_TRUE(put);
+    for (const auto& read : adapter.GetBatch(gets)) ASSERT_TRUE(read);
+    EXPECT_EQ(outs, values);
+    auto stats = adapter.RegistrationStats();
+    EXPECT_EQ(stats.window_transfers, 2 * kKeys);
+    EXPECT_EQ(stats.fallback_transfers, 0u);
+    EXPECT_EQ(stats.failed_registrations, 0u);
+
+    adapter.UnregisterBuffer(outs.data());
+    adapter.UnregisterBuffer(values.data());
+    EXPECT_EQ(adapter.RegistrationStats().registered_bytes, 0u);
+    std::fill(outs.begin(), outs.end(), 0);
+    ASSERT_TRUE(adapter.Get(gets[3].logical_key, gets[3].buffer, kSize));
+    EXPECT_TRUE(std::equal(outs.begin() + 3 * kSize, outs.begin() + 4 * kSize,
+                           values.begin() + 3 * kSize));
+    EXPECT_EQ(adapter.RegistrationStats().fallback_transfers, 1u);
+
+    std::vector<std::string> keys;
+    for (const auto& get : gets) keys.push_back(get.logical_key);
+    for (const auto& deleted : adapter.DeleteBatch(keys)) ASSERT_TRUE(deleted);
+}
 #endif
 
 }  // namespace

@@ -55,10 +55,42 @@ tl::expected<void, ErrorCode> ValkeyObjectStorageAdapter::Init() {
     } catch (...) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
-    initialized_ = true;
+    {
+        std::lock_guard lock(buffers_mutex_);
+        for (const auto& [base, size] : pending_buffers_)
+            driver_->RegisterMemory(base, size);
+        pending_buffers_.clear();
+        initialized_ = true;
+    }
     LOG(INFO) << "Valkey DFS backend initialized, key_prefix=" << key_prefix_
               << ", concurrency=" << driver_->Concurrency();
     return {};
+}
+
+void ValkeyObjectStorageAdapter::RegisterBuffer(void* base, size_t size) {
+    std::lock_guard lock(buffers_mutex_);
+    if (initialized_)
+        driver_->RegisterMemory(base, size);
+    else
+        pending_buffers_[base] = size;
+}
+
+ValkeyRegistrationStats ValkeyObjectStorageAdapter::RegistrationStats() const {
+    std::lock_guard lock(buffers_mutex_);
+    return initialized_ ? driver_->RegistrationStats()
+                        : ValkeyRegistrationStats{};
+}
+
+void ValkeyObjectStorageAdapter::UnregisterBuffer(void* base) {
+    {
+        std::lock_guard lock(buffers_mutex_);
+        if (!initialized_) {
+            pending_buffers_.erase(base);
+            return;
+        }
+    }
+    // Waits for transfers on the memory, so not under the lock.
+    driver_->UnregisterMemory(base);
 }
 
 // Valkey keys are binary-safe, so the logical key needs no encoding; the

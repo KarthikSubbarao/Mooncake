@@ -7,6 +7,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "storage/distributed/valkey/valkey_connection_pool.h"
 #include "types.h"
 
 namespace mooncake {
@@ -40,6 +41,15 @@ class ValkeyDriver {
                                                 size_t len) = 0;
     // A missing key is success.
     virtual tl::expected<void, ErrorCode> Delete(std::string_view key) = 0;
+
+    // Host memory that stays mapped until UnregisterMemory(base). Transfers
+    // into it may reuse a registration instead of registering their buffer.
+    // Called after Init().
+    virtual void RegisterMemory(void* /*base*/, size_t /*size*/) {}
+    // Returns once nothing the driver holds lets the server reach the memory
+    // added at `base`.
+    virtual void UnregisterMemory(void* /*base*/) {}
+    virtual ValkeyRegistrationStats RegistrationStats() const { return {}; }
 };
 
 // Builds the GLIDE-backed driver from MOONCAKE_VALKEY_* variables.

@@ -39,9 +39,11 @@ class DfsValkeyClientTest : public ::testing::Test {
 
         FileStorageConfig file_config;
         file_config.storage_backend_type = StorageBackendType::kDistributed;
+        auto adapter = std::make_unique<ValkeyObjectStorageAdapter>();
+        adapter_ = adapter.get();
         backend_ = std::make_shared<DistributedStorageBackend>(
             file_config, DistributedStorageConfig::FromEnvironment(), nullptr,
-            std::make_unique<ValkeyObjectStorageAdapter>());
+            std::move(adapter));
         ASSERT_TRUE(backend_->Init());
         client_->SetDfsStorageBackend(backend_);
         // A second adapter on the same deployment, to see and change what
@@ -109,6 +111,7 @@ class DfsValkeyClientTest : public ::testing::Test {
     testing::InProcMaster master_;
     std::shared_ptr<Client> client_;
     std::shared_ptr<DistributedStorageBackend> backend_;
+    ValkeyObjectStorageAdapter* adapter_ = nullptr;  // owned by backend_
     // Built in SetUp, after the key prefix is set in the environment.
     std::optional<ValkeyObjectStorageAdapter> direct_;
     std::chrono::steady_clock::time_point lease_deadline_{};
@@ -148,6 +151,45 @@ TEST_F(DfsValkeyClientTest, ValueEvictedByModuleIsReconciledAsMiss) {
     EXPECT_FALSE(client_->Query(key));
     ASSERT_TRUE(client_->Put(key, slices, DfsOnlyConfig()));
     EXPECT_EQ(ReadThroughClient(key, value.size()), value);
+}
+
+TEST_F(DfsValkeyClientTest,
+       RegisteredClientMemoryIsReachedThroughKeptRegistrations) {
+    const std::string key = "registered_memory";
+    std::string value(4 << 20, '\0'), out(value.size(), '\0');
+    for (size_t i = 0; i < value.size(); ++i)
+        value[i] = static_cast<char>(i * 13);
+    ASSERT_TRUE(
+        client_->RegisterLocalMemory(value.data(), value.size(), "cpu:0"));
+    ASSERT_TRUE(client_->RegisterLocalMemory(out.data(), out.size(), "cpu:0"));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    // Each buffer is one piece, kept on every connection.
+    const char* configured = std::getenv("MOONCAKE_VALKEY_CONNECTIONS");
+    const size_t connections = configured ? std::stoul(configured) : 8;
+    while (adapter_->RegistrationStats().registrations < 2 * connections) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    ASSERT_TRUE(client_->Put(key, slices, DfsOnlyConfig()));
+    auto query = client_->Query(key);
+    ASSERT_TRUE(query);
+    std::vector<Slice> out_slices{{out.data(), out.size()}};
+    ASSERT_TRUE(client_->Get(key, *query, out_slices));
+    EXPECT_EQ(out, value);
+    const auto stats = adapter_->RegistrationStats();
+    EXPECT_EQ(stats.window_transfers, 2u);
+    EXPECT_EQ(stats.fallback_transfers, 0u);
+
+    // Unregistering returns only once Valkey can no longer reach the memory.
+    ASSERT_TRUE(client_->unregisterLocalMemory(out.data()));
+    ASSERT_TRUE(client_->unregisterLocalMemory(value.data()));
+    EXPECT_EQ(adapter_->RegistrationStats().registered_bytes, 0u);
+    lease_deadline_ = query->lease_timeout;
+    WaitForReadLease();
+    ASSERT_TRUE(client_->Remove(key));
 }
 
 }  // namespace mooncake::test

@@ -2,9 +2,7 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -47,6 +45,8 @@ struct Config {
     std::vector<std::string> rdma_interfaces;
     // Bounds non-transfer commands; GLIDE applies no timeout to a transfer.
     uint32_t request_timeout_ms = 5000;
+    // Memory kept registered across transfers; see ValkeyConnectionPool.
+    ValkeyRegistrationLimits registration;
 };
 
 std::vector<std::string> SplitList(const std::string& list) {
@@ -96,24 +96,36 @@ tl::expected<Config, ErrorCode> ReadConfig() {
     const int timeout_ms =
         Environ::ReadOr(Variables::MOONCAKE_VALKEY_REQUEST_TIMEOUT_MS,
                         static_cast<int>(config.request_timeout_ms));
+    const auto region_bytes =
+        Environ::ReadOr(Variables::MOONCAKE_VALKEY_REGION_BYTES,
+                        static_cast<int64_t>(config.registration.chunk_bytes));
+    const auto registered_bytes_limit =
+        Environ::ReadOr(Variables::MOONCAKE_VALKEY_REGISTERED_BYTES_LIMIT,
+                        static_cast<int64_t>(config.registration.total_bytes));
 
     if (config.addresses.empty()) {
         LOG(ERROR) << "Valkey: MOONCAKE_VALKEY_ADDRESSES is not set";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (connections <= 0 || timeout_ms <= 0 ||
+    if (connections <= 0 || timeout_ms <= 0 || region_bytes <= 0 ||
+        registered_bytes_limit < 0 ||
         (config.rdma_provider != "efa-direct" &&
          config.rdma_provider != "tcp") ||
         (!config.username.empty() && config.password.empty())) {
         LOG(ERROR) << "Valkey: invalid configuration, connections="
                    << connections << ", request_timeout_ms=" << timeout_ms
                    << ", rdma_provider=" << config.rdma_provider
+                   << ", region_bytes=" << region_bytes
+                   << ", registered_bytes_limit=" << registered_bytes_limit
                    << ", username set without a password="
                    << (!config.username.empty() && config.password.empty());
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     config.connections = static_cast<size_t>(connections);
     config.request_timeout_ms = static_cast<uint32_t>(timeout_ms);
+    config.registration.chunk_bytes = static_cast<size_t>(region_bytes);
+    config.registration.total_bytes =
+        static_cast<size_t>(registered_bytes_limit);
     return config;
 }
 
@@ -125,10 +137,8 @@ class GlideValkeyDriver final : public ValkeyDriver {
    public:
     explicit GlideValkeyDriver(Config config) : config_(std::move(config)) {}
 
-    ~GlideValkeyDriver() override {
-        for (const void* client : idle_)
-            if (client) glide::close_client(client);
-    }
+    // The pool frees its registrations, then closes its clients.
+    ~GlideValkeyDriver() override = default;
 
     tl::expected<void, ErrorCode> Init() override {
         if (!glide::rdma_usable()) {
@@ -137,12 +147,41 @@ class GlideValkeyDriver final : public ValkeyDriver {
                           "overrides its location)";
             return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
         }
+        std::vector<const void*> clients;
         for (size_t i = 0; i < config_.connections; ++i) {
             const void* client = Open(next_index_++);
-            if (!client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
-            idle_.push_back(client);
+            if (!client) {
+                for (const void* opened : clients) glide::close_client(opened);
+                return tl::make_unexpected(ErrorCode::RPC_FAIL);
+            }
+            clients.push_back(client);
         }
+        ValkeyRegistrationOps ops;
+        ops.register_region = [](const void* client, void* base,
+                                 size_t size) -> void* {
+            return Register(client, base, size);
+        };
+        ops.free_region = [this](void* handle) {
+            FreeRegion(static_cast<glide::RdmaRegion*>(handle));
+        };
+        ops.close_client = [](const void* client) {
+            glide::close_client(client);
+        };
+        pool_ = std::make_unique<ValkeyConnectionPool>(
+            std::move(clients), std::move(ops), config_.registration);
         return {};
+    }
+
+    void RegisterMemory(void* base, size_t size) override {
+        if (pool_) pool_->AddMemory(base, size);
+    }
+
+    void UnregisterMemory(void* base) override {
+        if (pool_) pool_->RemoveMemory(base);
+    }
+
+    ValkeyRegistrationStats RegistrationStats() const override {
+        return pool_ ? pool_->GetStats() : ValkeyRegistrationStats{};
     }
 
     size_t Concurrency() const override { return config_.connections; }
@@ -161,15 +200,15 @@ class GlideValkeyDriver final : public ValkeyDriver {
     }
 
     tl::expected<void, ErrorCode> Delete(std::string_view key) override {
-        Lease lease(*this);
-        if (!lease.client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        auto lease = pool_->Acquire();
+        const void* client = Connected(lease);
+        if (!client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
         static constexpr char kDel[] = "DEL";
         const uintptr_t args[] = {reinterpret_cast<uintptr_t>(kDel),
                                   reinterpret_cast<uintptr_t>(key.data())};
         const unsigned long lens[] = {sizeof(kDel) - 1, key.size()};
-        glide::CommandResult* result =
-            glide::command(lease.client, 0, glide::CustomCommand, 2, args, lens,
-                           nullptr, 0, 0);
+        glide::CommandResult* result = glide::command(
+            client, 0, glide::CustomCommand, 2, args, lens, nullptr, 0, 0);
         tl::expected<void, ErrorCode> status;
         if (!result || result->command_error) {
             LOG(ERROR) << "Valkey: DEL failed: "
@@ -184,28 +223,47 @@ class GlideValkeyDriver final : public ValkeyDriver {
     }
 
    private:
-    // Borrows one of the fixed connection slots for one call. An empty slot,
-    // left by a failed reconnect or by a transfer that ended without a server
-    // reply (GLIDE then revokes the connection's regions), reconnects here.
-    struct Lease {
-        explicit Lease(GlideValkeyDriver& driver) : driver(driver) {
-            {
-                std::unique_lock lock(driver.mutex_);
-                driver.changed_.wait(lock,
-                                     [&] { return !driver.idle_.empty(); });
-                client = driver.idle_.back();
-                driver.idle_.pop_back();
-            }
-            if (!client) client = driver.Open(driver.next_index_++);
-        }
-        ~Lease() {
-            std::lock_guard lock(driver.mutex_);
-            driver.idle_.push_back(client);
-            driver.changed_.notify_one();
-        }
-        GlideValkeyDriver& driver;
-        const void* client = nullptr;
-    };
+    // The slot's client, reconnecting a slot left empty by a failed
+    // reconnect or by a transfer that ended without a server reply.
+    const void* Connected(ValkeyConnectionPool::Lease& lease) {
+        if (const void* client = lease.client()) return client;
+        const void* client = Open(next_index_++);
+        if (client) lease.set_client(client);
+        return client;
+    }
+
+    // Registers [base, base + size) on `client`, or returns null.
+    static glide::RdmaRegion* Register(const void* client, void* base,
+                                       size_t size) {
+        glide::RdmaRegistration* registration = glide::register_rdma_region(
+            client, static_cast<uint8_t*>(base), size);
+        glide::RdmaRegion* region =
+            registration ? registration->region : nullptr;
+        if (!region)
+            LOG(ERROR) << "Valkey: registering " << size << " bytes failed: "
+                       << ErrorText(registration ? registration->error_message
+                                                 : nullptr);
+        glide::free_rdma_registration(registration);
+        return region;
+    }
+
+    // Frees a region no transfer is using. The memory may be reused once
+    // this returns, so it waits until the server can no longer reach it.
+    void FreeRegion(glide::RdmaRegion* region) {
+        glide::RdmaMemoryHold* hold = glide::free_rdma_region(region);
+        if (!hold) return;
+        const auto deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(config_.request_timeout_ms);
+        while (!glide::rdma_memory_released(hold) &&
+               !glide::rdma_memory_leaked(hold) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!glide::rdma_memory_released(hold))
+            LOG(ERROR) << "Valkey: the server may still reach a buffer "
+                          "after a failed transfer";
+        glide::free_rdma_memory_hold(hold);
+    }
 
     const void* Open(size_t index) {
         connection_request::ConnectionRequest request;
@@ -251,29 +309,27 @@ class GlideValkeyDriver final : public ValkeyDriver {
         return client;
     }
 
-    // Registers the caller's buffer for this one transfer, so any host
-    // memory works without a staging copy.
+    // Sends a window of a registration the slot keeps when one holds the
+    // buffer; otherwise registers the buffer for this one transfer, so any
+    // host memory works without a staging copy.
     tl::expected<size_t, ErrorCode> Transfer(bool write, std::string_view key,
                                              void* buf, size_t len) {
-        Lease lease(*this);
-        if (!lease.client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
-        glide::RdmaRegistration* registration = glide::register_rdma_region(
-            lease.client, static_cast<uint8_t*>(buf), len);
+        auto lease = pool_->Acquire(buf, len);
+        const void* client = Connected(lease);
+        if (!client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        const bool kept = lease.window().has_value();
         glide::RdmaRegion* region =
-            registration ? registration->region : nullptr;
-        if (!region)
-            LOG(ERROR) << "Valkey: registering " << len << " bytes failed: "
-                       << ErrorText(registration ? registration->error_message
-                                                 : nullptr);
-        glide::free_rdma_registration(registration);
+            kept ? static_cast<glide::RdmaRegion*>(lease.window()->handle)
+                 : Register(client, buf, len);
         if (!region) return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        const size_t offset = kept ? lease.window()->offset : 0;
 
         const auto* key_bytes = reinterpret_cast<const uint8_t*>(key.data());
         glide::RdmaResult* result =
-            write ? glide::rdma_set(lease.client, key_bytes, key.size(), region,
-                                    0, len, glide::Skip, 0)
-                  : glide::rdma_get(lease.client, key_bytes, key.size(), region,
-                                    0, len);
+            write ? glide::rdma_set(client, key_bytes, key.size(), region,
+                                    offset, len, glide::Skip, 0)
+                  : glide::rdma_get(client, key_bytes, key.size(), region,
+                                    offset, len);
         tl::expected<size_t, ErrorCode> status = len;
         if (result->error_message) {
             LOG(ERROR) << "Valkey: "
@@ -289,32 +345,17 @@ class GlideValkeyDriver final : public ValkeyDriver {
         const bool closed = result->region_closed;
         glide::free_rdma_result(result);
 
-        // The caller may reuse its buffer once this returns, so wait until
-        // the server can no longer reach it.
-        if (glide::RdmaMemoryHold* hold = glide::free_rdma_region(region)) {
-            const auto deadline =
-                std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(config_.request_timeout_ms);
-            while (!glide::rdma_memory_released(hold) &&
-                   !glide::rdma_memory_leaked(hold) &&
-                   std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (!glide::rdma_memory_released(hold))
-                LOG(ERROR) << "Valkey: the server may still reach a buffer "
-                              "after a failed transfer";
-            glide::free_rdma_memory_hold(hold);
-        }
-        if (closed) {
-            glide::close_client(lease.client);
-            lease.client = nullptr;
-        }
+        // The caller may reuse its buffer once this returns, so a region made
+        // for this transfer goes now; a kept one stays for the next.
+        if (!kept) FreeRegion(region);
+        // The transfer ended without the server's reply, so GLIDE revoked the
+        // region: replace the connection along with every region it keeps.
+        if (closed) lease.Reset();
         return status;
     }
 
     const Config config_;
-    std::mutex mutex_;
-    std::condition_variable changed_;
-    std::vector<const void*> idle_;  // null slots reconnect on next use
+    std::unique_ptr<ValkeyConnectionPool> pool_;
     // Picks the fabric interface of a reconnecting slot.
     std::atomic<size_t> next_index_{0};
 };

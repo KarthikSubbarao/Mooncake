@@ -141,6 +141,14 @@ class ObjectStorageAdapter {
     virtual tl::expected<void, ErrorCode> CheckHealth() {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
+    // Host memory that offload sources or load buffers live in, for adapters
+    // whose storage service reads and writes caller memory directly (e.g.
+    // over RDMA). RegisterBuffer may come before Init(); UnregisterBuffer
+    // returns once the service can no longer reach the memory, and comes
+    // before the memory is freed. Optional; the default ignores both.
+    virtual void RegisterBuffer(void* /*base*/, size_t /*size*/) {}
+    virtual void UnregisterBuffer(void* /*base*/) {}
+
     virtual const char* GetName() const = 0;
 
     // Single-attempt entry points for the immutable-object backend. Support

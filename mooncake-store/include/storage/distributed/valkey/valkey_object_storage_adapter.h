@@ -1,7 +1,9 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -45,6 +47,9 @@ class ValkeyObjectStorageAdapter final : public ObjectStorageAdapter {
     tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() override;
 
     tl::expected<void, ErrorCode> Init() override;
+    void RegisterBuffer(void* base, size_t size) override;
+    void UnregisterBuffer(void* base) override;
+    ValkeyRegistrationStats RegistrationStats() const;
     const char* GetName() const override { return kValkeyAdapterName; }
 
    private:
@@ -58,6 +63,9 @@ class ValkeyObjectStorageAdapter final : public ObjectStorageAdapter {
     std::string key_prefix_;
     std::unique_ptr<ThreadPool> workers_;
     bool initialized_ = false;
+    // Memory registered before Init(), handed to the driver once it is up.
+    mutable std::mutex buffers_mutex_;
+    std::map<void*, size_t> pending_buffers_;
 };
 
 }  // namespace mooncake

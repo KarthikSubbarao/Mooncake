@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -69,8 +70,19 @@ class PinnedBufferPool {
         }
     };
 
+    // Told about each pinned buffer: registered=true after it is allocated,
+    // registered=false before it is freed. Never called under the pool's lock.
+    using MemoryHook =
+        std::function<void(void* base, size_t size, bool registered)>;
+
     explicit PinnedBufferPool(size_t max_pool_size = kDefaultMaxPoolSize)
         : max_pool_size_(max_pool_size) {}
+
+    // Set before the first Acquire: buffers allocated earlier are not reported.
+    void SetMemoryHook(MemoryHook hook) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        hook_ = std::move(hook);
+    }
 
     ~PinnedBufferPool() { Clear(); }
 
@@ -88,7 +100,11 @@ class PinnedBufferPool {
                 }
             }
         }
-        return AllocNew(size);
+        Buffer buf = AllocNew(size);
+        if (buf.pinned_host.addr) {
+            if (auto hook = Hook()) hook(buf.data, buf.capacity, true);
+        }
+        return buf;
     }
 
     // Never falls back to pageable memory.
@@ -103,21 +119,30 @@ class PinnedBufferPool {
     }
 
     void Release(Buffer buf) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (pool_.size() < max_pool_size_) {
-            pool_.push_back(std::move(buf));
-        } else {
-            // Pool full: free immediately to bound pinned memory usage.
-            FreeBuffer(buf);
+        MemoryHook hook;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (pool_.size() < max_pool_size_) {
+                pool_.push_back(std::move(buf));
+                return;
+            }
+            hook = hook_;
         }
+        // Pool full: free immediately to bound pinned memory usage.
+        FreeBuffer(buf, hook);
     }
 
     void Clear() {
-        std::lock_guard<std::mutex> lk(mutex_);
-        for (auto& buf : pool_) {
-            FreeBuffer(buf);
+        std::vector<Buffer> buffers;
+        MemoryHook hook;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            buffers.swap(pool_);
+            hook = hook_;
         }
-        pool_.clear();
+        for (auto& buf : buffers) {
+            FreeBuffer(buf, hook);
+        }
     }
 
    private:
@@ -127,7 +152,13 @@ class PinnedBufferPool {
         return Buffer::Pageable(size);
     }
 
-    static void FreeBuffer(Buffer& buf) {
+    MemoryHook Hook() {
+        std::lock_guard<std::mutex> lk(mutex_);
+        return hook_;
+    }
+
+    static void FreeBuffer(Buffer& buf, const MemoryHook& hook) {
+        if (hook && buf.pinned_host.addr) hook(buf.data, buf.capacity, false);
         buf.pinned_host.reset();
         buf.pageable_host.reset();
         buf = {};
@@ -136,6 +167,7 @@ class PinnedBufferPool {
     const size_t max_pool_size_;
     std::mutex mutex_;
     std::vector<Buffer> pool_;
+    MemoryHook hook_;
 };
 
 }  // namespace mooncake

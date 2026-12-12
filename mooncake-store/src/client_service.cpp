@@ -4261,11 +4261,29 @@ tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
             addr, length, location, remote_accessible, update_metadata) != 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    // Device memory reaches the DFS backend through host staging buffers, so
+    // only host memory is shared with it.
+    device::PointerInfo info{};
+    auto accelerators = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    if (accelerators.FindDeviceForPointer(addr, &info) == nullptr) {
+        std::lock_guard<std::mutex> lock(dfs_host_memory_mutex_);
+        dfs_host_memory_[addr] = length;
+        if (dfs_storage_backend_)
+            dfs_storage_backend_->RegisterBuffer(addr, length);
+    }
     return {};
 }
 
 tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     void* addr, bool update_metadata) {
+    // The DFS backend lets go of the memory first: this waits for its
+    // transfers into the memory, so it runs outside the lock.
+    std::shared_ptr<DistributedStorageBackend> dfs_backend;
+    {
+        std::lock_guard<std::mutex> lock(dfs_host_memory_mutex_);
+        if (dfs_host_memory_.erase(addr)) dfs_backend = dfs_storage_backend_;
+    }
+    if (dfs_backend) dfs_backend->UnregisterBuffer(addr);
     const int rc =
         transfer_engine_->unregisterLocalMemory(addr, update_metadata);
     if (rc != 0) {
@@ -4489,7 +4507,25 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
 
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
-    dfs_storage_backend_ = std::move(backend);
+    {
+        std::lock_guard<std::mutex> lock(dfs_host_memory_mutex_);
+        dfs_storage_backend_ = std::move(backend);
+        if (dfs_storage_backend_) {
+            for (const auto& [addr, length] : dfs_host_memory_)
+                dfs_storage_backend_->RegisterBuffer(addr, length);
+        }
+    }
+    // Device writes to DFS are staged in pinned host buffers; share those too.
+    std::weak_ptr<DistributedStorageBackend> weak = dfs_storage_backend_;
+    pinned_buffer_pool_->SetMemoryHook(
+        [weak](void* base, size_t size, bool registered) {
+            auto dfs_backend = weak.lock();
+            if (!dfs_backend) return;
+            if (registered)
+                dfs_backend->RegisterBuffer(base, size);
+            else
+                dfs_backend->UnregisterBuffer(base);
+        });
     EnsureStorageControlPlaneStarted();
 }
 

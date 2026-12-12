@@ -32,6 +32,19 @@ DEFINE_uint32(set_threads, 8, "Threads issuing Put of fresh keys");
 DEFINE_uint32(duration, 60, "Seconds of mixed load after the fill");
 DEFINE_uint32(interval, 10, "Seconds between progress lines");
 DEFINE_bool(fill, true, "Prefill the read keys before the mixed phase");
+DEFINE_bool(register_buffers, true,
+            "Register each thread's buffer with the client, as an engine "
+            "registers the buffers it reads and writes KV through");
+DEFINE_uint32(churn_ms, 0,
+              "Every N ms, unregister and re-register every worker's buffer "
+              "from another thread while the workers keep transferring "
+              "(0 = off), and report how long unregistering took");
+DEFINE_uint64(churn_extra_bytes, 0,
+              "With churn_ms, also register and unregister a buffer of this "
+              "many bytes each round");
+DEFINE_uint32(verify_every, 0,
+              "Check every Nth GET's bytes against what the fill wrote "
+              "(0 checks none); a failed check counts as a GET error");
 
 namespace mooncake {
 namespace {
@@ -92,6 +105,79 @@ std::string ReadKey(uint64_t i) {
     return FLAGS_prefix + ":r:" + std::to_string(i);
 }
 
+// The value the fill writes for read key `i`: every 8 bytes differ, and so do
+// the values of different keys, so a short, stale or misplaced read fails.
+uint64_t PatternWord(uint64_t key, uint64_t word) {
+    uint64_t x = (key + 1) * 0x9E3779B97F4A7C15ull + word;
+    x ^= x >> 31;
+    return x * 0xBF58476D1CE4E5B9ull;
+}
+
+void FillPattern(std::vector<char>& buffer, uint64_t key) {
+    auto* words = reinterpret_cast<uint64_t*>(buffer.data());
+    for (size_t w = 0; w < buffer.size() / 8; ++w)
+        words[w] = PatternWord(key, w);
+    for (size_t b = buffer.size() / 8 * 8; b < buffer.size(); ++b)
+        buffer[b] = static_cast<char>(key);
+}
+
+bool MatchesPattern(const std::vector<char>& buffer, uint64_t key) {
+    const auto* words = reinterpret_cast<const uint64_t*>(buffer.data());
+    for (size_t w = 0; w < buffer.size() / 8; ++w)
+        if (words[w] != PatternWord(key, w)) return false;
+    for (size_t b = buffer.size() / 8 * 8; b < buffer.size(); ++b)
+        if (buffer[b] != static_cast<char>(key)) return false;
+    return true;
+}
+
+// Registers a thread's buffer with the client for the thread's lifetime.
+// Register and Unregister may also run from the churn thread.
+class RegisteredBuffer {
+   public:
+    RegisteredBuffer(Client& client, size_t size, char fill)
+        : bytes(size, fill), client_(client) {
+        if (FLAGS_register_buffers) Register();
+    }
+    ~RegisteredBuffer() { Unregister(); }
+
+    void Register() {
+        std::lock_guard lock(mutex_);
+        if (registered_) return;
+        registered_ =
+            client_.RegisterLocalMemory(bytes.data(), bytes.size(), "cpu:0")
+                .has_value();
+        if (!registered_)
+            LOG(ERROR) << "RegisterLocalMemory of " << bytes.size()
+                       << " bytes failed";
+    }
+    void Unregister() {
+        std::lock_guard lock(mutex_);
+        if (registered_) (void)client_.unregisterLocalMemory(bytes.data());
+        registered_ = false;
+    }
+
+    std::vector<char> bytes;
+
+   private:
+    Client& client_;
+    std::mutex mutex_;
+    bool registered_ = false;
+};
+
+// The workers' buffers, for the churn thread.
+struct BufferList {
+    std::mutex mutex;
+    std::vector<RegisteredBuffer*> buffers;
+    void Add(RegisteredBuffer* buffer) {
+        std::lock_guard lock(mutex);
+        buffers.push_back(buffer);
+    }
+    void Remove(RegisteredBuffer* buffer) {
+        std::lock_guard lock(mutex);
+        buffers.erase(std::find(buffers.begin(), buffers.end(), buffer));
+    }
+};
+
 int Run() {
     auto created = Client::Create(FLAGS_local_hostname, "P2PHANDSHAKE", "tcp",
                                   std::nullopt, FLAGS_master);
@@ -120,10 +206,12 @@ int Run() {
         std::vector<std::thread> workers;
         for (uint32_t t = 0; t < threads; ++t)
             workers.emplace_back([&] {
-                std::vector<char> value(size, 'f');
-                std::vector<Slice> slices{{value.data(), size}};
-                for (uint64_t i; (i = next++) < FLAGS_keys;)
+                RegisteredBuffer value(*client, size, 'f');
+                std::vector<Slice> slices{{value.bytes.data(), size}};
+                for (uint64_t i; (i = next++) < FLAGS_keys;) {
+                    if (FLAGS_verify_every) FillPattern(value.bytes, i);
                     if (!client->Put(ReadKey(i), slices, DfsOnly())) ++failed;
+                }
             });
         for (auto& worker : workers) worker.join();
         const double seconds =
@@ -136,32 +224,82 @@ int Run() {
 
     Stats gets, sets, queries;
     std::atomic<bool> stop{false};
+    std::atomic<uint64_t> verified{0}, verify_failures{0};
+    BufferList churned;
     std::vector<std::thread> workers;
     for (uint32_t t = 0; t < FLAGS_get_threads; ++t)
         workers.emplace_back([&, t] {
             std::mt19937_64 random(t + 1);
-            std::vector<char> out(size);
-            std::vector<Slice> slices{{out.data(), size}};
-            while (!stop) {
-                const auto key = ReadKey(random() % FLAGS_keys);
+            RegisteredBuffer out(*client, size, 0);
+            churned.Add(&out);
+            std::vector<Slice> slices{{out.bytes.data(), size}};
+            for (uint64_t n = 1; !stop; ++n) {
+                const uint64_t index = random() % FLAGS_keys;
+                const auto key = ReadKey(index);
                 const auto start = Clock::now();
                 auto query = client->Query(key);
                 // The master RPC's share of the GET, reported on its own.
                 queries.Add(query.has_value(), Clock::now() - start);
-                const bool ok = query && client->Get(key, *query, slices);
-                gets.Add(ok, Clock::now() - start);
+                bool ok = query && client->Get(key, *query, slices);
+                const auto latency = Clock::now() - start;
+                if (ok && FLAGS_verify_every && n % FLAGS_verify_every == 0) {
+                    ok = MatchesPattern(out.bytes, index);
+                    if (!ok) {
+                        LOG(ERROR) << "GET of " << key
+                                   << " returned bytes the fill did not write";
+                        ++verify_failures;
+                    }
+                    ++verified;
+                    std::fill(out.bytes.begin(), out.bytes.end(), 0);
+                }
+                gets.Add(ok, latency);
             }
+            churned.Remove(&out);
         });
     for (uint32_t t = 0; t < FLAGS_set_threads; ++t)
         workers.emplace_back([&, t] {
-            std::vector<char> value(size, 's');
-            std::vector<Slice> slices{{value.data(), size}};
+            RegisteredBuffer value(*client, size, 's');
+            churned.Add(&value);
+            std::vector<Slice> slices{{value.bytes.data(), size}};
             for (uint64_t seq = 0; !stop; ++seq) {
                 const auto key = FLAGS_prefix + ":w:" + std::to_string(t) +
                                  ":" + std::to_string(seq);
                 const auto start = Clock::now();
                 const bool ok = client->Put(key, slices, DfsOnly()).has_value();
                 sets.Add(ok, Clock::now() - start);
+            }
+            churned.Remove(&value);
+        });
+    Stats unregisters;
+    std::thread churn;
+    if (FLAGS_churn_ms)
+        churn = std::thread([&] {
+            std::unique_ptr<RegisteredBuffer> extra;
+            while (!stop) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(FLAGS_churn_ms));
+                if (stop) break;
+                std::vector<RegisteredBuffer*> buffers;
+                {
+                    std::lock_guard lock(churned.mutex);
+                    buffers = churned.buffers;
+                }
+                // Removing a buffer waits for the transfers using it.
+                for (auto* buffer : buffers) {
+                    const auto start = Clock::now();
+                    buffer->Unregister();
+                    unregisters.Add(true, Clock::now() - start);
+                    buffer->Register();
+                }
+                if (FLAGS_churn_extra_bytes) {
+                    if (extra) {  // the previous round's buffer
+                        const auto start = Clock::now();
+                        extra->Unregister();
+                        unregisters.Add(true, Clock::now() - start);
+                    }
+                    extra = std::make_unique<RegisteredBuffer>(
+                        *client, FLAGS_churn_extra_bytes, 'x');
+                }
             }
         });
 
@@ -182,8 +320,23 @@ int Run() {
         std::fflush(stdout);
     }
     stop = true;
+    if (churn.joinable()) churn.join();
     for (auto& worker : workers) worker.join();
-    return 0;
+    if (FLAGS_churn_ms) {
+        auto& times = unregisters.latency_us;
+        std::sort(times.begin(), times.end());
+        std::printf(
+            "churn: %zu unregisters, p50 %.2f ms, p99 %.2f ms, max %.2f ms\n",
+            times.size(),
+            times.empty() ? 0.0 : times[times.size() / 2] / 1000.0,
+            times.empty() ? 0.0 : times[times.size() * 99 / 100] / 1000.0,
+            times.empty() ? 0.0 : times.back() / 1000.0);
+    }
+    if (FLAGS_verify_every)
+        std::printf("verified %lu GETs, %lu with wrong bytes\n",
+                    verified.load(), verify_failures.load());
+    std::fflush(stdout);
+    return verify_failures ? 2 : 0;
 }
 
 }  // namespace

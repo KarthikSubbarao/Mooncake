@@ -4,6 +4,7 @@
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1252,6 +1253,11 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    // Host memory registered through RegisterLocalMemory, shared with the
+    // DFS backend so its transfers can reach it without registering per
+    // request. Guarded by dfs_host_memory_mutex_.
+    std::mutex dfs_host_memory_mutex_;
+    std::map<void*, size_t> dfs_host_memory_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of

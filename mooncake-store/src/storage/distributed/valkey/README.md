@@ -18,9 +18,23 @@ connection. The backend drives these commands through the
 [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) C API, the same
 client the module's other integrations use.
 
-- Each transfer registers its own buffer for its duration, so any host
-  memory works with no staging copy. A value scattered over several slices is
-  gathered into one buffer first, because one command transfers one window.
+- Host memory registered with `Client::RegisterLocalMemory`, and the pinned
+  buffers that stage device writes, stay registered with every connection.
+  A transfer into that memory sends a window of the kept registration, which
+  removes a registration from every transfer (at 1 MiB on EFA this is the
+  difference between 48 and about 260 Gbps per two clients).
+  - Registration runs on background threads, at most half the connections
+    at once, in pieces of `MOONCAKE_VALKEY_REGION_BYTES`, so no call maps a
+    whole large buffer and no transfer waits for one. Every piece gets one
+    connection's registration before any gets a second, up to
+    `MOONCAKE_VALKEY_REGISTERED_BYTES_LIMIT` bytes over all connections.
+  - A transfer whose buffer has no kept registration on its connection, or
+    whose window crosses a piece boundary, registers its own buffer for that
+    transfer only, so any host memory still works.
+  - `unregisterLocalMemory` returns only once no connection can reach the
+    memory, waiting only for connections that hold it.
+- A value scattered over several slices is gathered into one buffer first,
+  because one command transfers one window.
 - GLIDE's sync client blocks for a whole transfer, so the backend opens
   `MOONCAKE_VALKEY_CONNECTIONS` connections and runs up to that many
   transfers at once. Batches fan out over them, and read completions are
@@ -79,6 +93,8 @@ later.
 | `MOONCAKE_VALKEY_RDMA_PROVIDER` | `efa-direct` | `efa-direct` for EFA, or `tcp` for development. |
 | `MOONCAKE_VALKEY_RDMA_INTERFACES` | empty | Comma-separated fabric domains, as `fi_info -p efa` names them, taken round-robin by the connections. Empty lets the provider choose. |
 | `MOONCAKE_VALKEY_REQUEST_TIMEOUT_MS` | 5000 | Bounds connection setup and non-transfer commands. A transfer has no timeout. |
+| `MOONCAKE_VALKEY_REGION_BYTES` | 1073741824 | Largest piece registered in one call. |
+| `MOONCAKE_VALKEY_REGISTERED_BYTES_LIMIT` | 17179869184 | Bytes kept registered over all connections together. Each connection holds its own registration of a piece, and every registration takes NIC page-table entries the Transfer Engine also needs; raise it for huge-page memory. |
 
 The module's own configuration (DRAM and NVMe sizes, eviction policy, fabric
 provider) is set on the Valkey server.

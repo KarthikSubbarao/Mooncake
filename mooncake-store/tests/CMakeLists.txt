@@ -494,6 +494,7 @@ else()
 endif()
 add_store_test(valkey_object_storage_adapter_test
                valkey_object_storage_adapter_test.cpp)
+add_store_test(valkey_connection_pool_test valkey_connection_pool_test.cpp)
 if(USE_VALKEY)
   target_compile_definitions(valkey_object_storage_adapter_test
                              PRIVATE MOONCAKE_VALKEY_TEST_GLIDE=1)

@@ -122,6 +122,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     storage/distributed/valkey/valkey_object_storage_adapter.cpp
     storage/distributed/valkey/glide_valkey_driver.cpp
+    storage/distributed/valkey/valkey_connection_pool.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp

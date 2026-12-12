@@ -75,6 +75,17 @@ class DistributedStorageBackend : public StorageBackendInterface {
         return UsesObjectStorage() && distributed_config_.UsesKvStore();
     }
 
+    // Forwards long-lived host memory to the object storage adapter, if there
+    // is one (see ObjectStorageAdapter::RegisterBuffer).
+    void RegisterBuffer(void* base, size_t size) {
+        if (object_storage_adapter_)
+            object_storage_adapter_->RegisterBuffer(base, size);
+    }
+    void UnregisterBuffer(void* base) {
+        if (object_storage_adapter_)
+            object_storage_adapter_->UnregisterBuffer(base);
+    }
+
     // True when reads go through a filesystem adapter that can read straight
     // into arbitrary host memory without an intermediate buffer.
     bool SupportsArbitraryHostReadBuffers() const;
