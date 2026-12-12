@@ -18,16 +18,30 @@ connection. The backend drives these commands through the
 [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) C API, the same
 client the module's other integrations use.
 
-- Each transfer registers its own buffer for its duration, so any host
-  memory works with no staging copy. A value scattered over several slices is
-  gathered into one buffer first, because one command transfers one window.
+- Each connection keeps a staging buffer of `MOONCAKE_VALKEY_STAGING_BYTES`
+  (16 MiB by default) registered for as long as the connection lives. A value
+  that fits is copied through it, so the caller's memory is never registered.
+  A larger value is transferred straight from or into the caller's memory,
+  which is registered for that one transfer. A value scattered over several
+  slices is gathered into one buffer first, because one command transfers one
+  window.
+- The staging buffer sits on the NUMA node of the connection's
+  `MOONCAKE_VALKEY_RDMA_INTERFACES` entry. On a p5.48xlarge, staging on the
+  other socket from its NIC halved GET throughput and made a few reads in
+  100,000 fail GLIDE's checksum.
 - GLIDE's sync client blocks for a whole transfer, so the backend opens
   `MOONCAKE_VALKEY_CONNECTIONS` connections and runs up to that many
   transfers at once. Batches fan out over them, and read completions are
   delivered on the calling thread.
 - A transfer that ends without a server reply makes GLIDE revoke the
-  connection's registrations. The backend waits until the server can no
-  longer reach the caller's buffer, then replaces the connection.
+  connection's registrations. The backend replaces the connection and waits
+  until the server can no longer reach the caller's buffer. A transfer that
+  failed because its connection dropped, or a read whose bytes did not match
+  the server's checksum, is then retried once; GET and SET are both
+  idempotent.
+- GLIDE's symbols are kept out of the dynamic symbol table of the libraries
+  that link it, such as the Python module, so another copy of GLIDE in the
+  same process (for example the Python client) cannot clash with them.
 
 ## Eviction and misses
 
@@ -79,14 +93,70 @@ later.
 | `MOONCAKE_VALKEY_RDMA_PROVIDER` | `efa-direct` | `efa-direct` for EFA, or `tcp` for development. |
 | `MOONCAKE_VALKEY_RDMA_INTERFACES` | empty | Comma-separated fabric domains, as `fi_info -p efa` names them, taken round-robin by the connections. Empty lets the provider choose. |
 | `MOONCAKE_VALKEY_REQUEST_TIMEOUT_MS` | 5000 | Bounds connection setup and non-transfer commands. A transfer has no timeout. |
+| `MOONCAKE_VALKEY_STAGING_BYTES` | 16777216 | Registered staging buffer per connection; values up to this size are copied through it. 0 registers every transfer instead. Memory used is this times `MOONCAKE_VALKEY_CONNECTIONS`. |
 
 The module's own configuration (DRAM and NVMe sizes, eviction policy, fabric
 provider) is set on the Valkey server.
 
+When `MOONCAKE_VALKEY_CLUSTER_MODE` is `false` and the server runs in cluster
+mode, initialization fails: a standalone client works only while one shard
+owns every slot, and would start failing with `MOVED` once the cluster gains a
+shard.
+
+## Amazon ElastiCache
+
+ElastiCache distributed KV caching (`cache.i8ge.48xlarge`, Valkey 9.1 or
+later) runs the module with cluster mode and in-transit encryption required.
+Point the backend at the cluster's configuration endpoint and log in as an
+RBAC user from the cluster's user group:
+
+```bash
+export MOONCAKE_DFS_FS_ADAPTER=valkey-large-object
+export MOONCAKE_DFS_SINGLE_TENANT=true
+export MOONCAKE_VALKEY_ADDRESSES=clustercfg.<name>.<id>.<region>.cache.amazonaws.com:6379
+export MOONCAKE_VALKEY_CLUSTER_MODE=true
+export MOONCAKE_VALKEY_TLS=true          # verified with the system trust store
+export MOONCAKE_VALKEY_USERNAME=mooncake # an RBAC user, e.g. access string "on ~* +@all"
+export MOONCAKE_VALKEY_PASSWORD=...
+```
+
+The client needs an EFA interface (`InterfaceType=efa`):
+
+- EFA traffic cannot cross Availability Zones or VPCs and is not routable, so
+  the client must be in the cluster's VPC and Availability Zone. In testing
+  the client was also in the cluster's subnet.
+- The security groups must allow all traffic between the client and the
+  cluster; in testing both used one group that allows all traffic from
+  itself.
+- The instance type needs EFA with RDMA read and write. EFA v1 types such as
+  g4dn and g5 cannot open efa-direct, and EFA traffic between P4d/P4de and
+  other instance types is not supported.
+
+Without `MOONCAKE_VALKEY_TLS=true` the connection times out, because the
+server never answers a plaintext handshake.
+
+Measured from an m8i.48xlarge (one 75 Gbps EFA) with `valkey_dfs_bench`, half
+the connections reading and half writing:
+
+| Value | Connections | GET / SET Gbps, per-transfer registration | GET / SET Gbps, staging |
+| --- | --- | --- | --- |
+| 1 MiB | 8 | 12.1 / 9.3 | 51.7 / 16.4 |
+| 1 MiB | 32 | 11.7 / 10.6 | 66.2 / 56.2 |
+| 4 MiB | 32 | 40.8 / 37.5 | 68.4 / 67.6 |
+| 16 MiB | 32 | 60.9 / 57.6 | 74.9 / 75.1 |
+| 64 MiB | 32 | 75.2 / 75.1 | 75.6 / 75.2 |
+
+Registering the caller's memory for every transfer runs at about 2,600
+registrations per second per client, whatever the connection count, which is
+what bounds the per-transfer column at small sizes.
+
 ## Testing
 
 `valkey_object_storage_adapter_test` covers the adapter against an in-memory
-driver. With `USE_VALKEY` it also has a live test, skipped unless
-`MOONCAKE_VALKEY_ADDRESSES` names a server. For a machine without EFA, start
+driver. With `USE_VALKEY` it also has live tests, skipped unless
+`MOONCAKE_VALKEY_ADDRESSES` names a server: round trips of batches, of many
+keys and of 64 and 256 MiB values through freshly allocated buffers, a read
+into a buffer smaller than the value, values around the staging size from
+unaligned offsets, and, against a cluster, the standalone client refusal. For a machine without EFA, start
 the module with `--largeobj.fabric-provider Emulated` and run the test with
 `MOONCAKE_VALKEY_RDMA_PROVIDER=tcp`.

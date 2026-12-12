@@ -187,6 +187,7 @@ struct ValkeyEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_VALKEY_RDMA_PROVIDER);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_VALKEY_RDMA_INTERFACES);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_VALKEY_REQUEST_TIMEOUT_MS);
+    MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_VALKEY_STAGING_BYTES);
 };
 
 struct OssAdapterEnvironmentVariables {
